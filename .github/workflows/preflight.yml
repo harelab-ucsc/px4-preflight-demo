@@ -113,19 +113,22 @@ jobs:
           path: _bundle/${{ matrix.name }}/
           retention-days: 14
 
-  # ── Single deploy job: aggregates all per-case bundles, publishes to a
-  #    per-run subdir under gh-pages, and links them in the PR comment. ──
+  # ── Single deploy job: aggregates all per-case bundles, uploads them to
+  #    a per-run prefix in S3 (served over HTTPS by CloudFront), and links
+  #    them in the PR comment. AWS access is via GitHub OIDC: no stored
+  #    keys. Objects expire after 30 days (bucket lifecycle rule).
+  #    Needs repo variables REPLAY_AWS_ROLE_ARN, REPLAY_AWS_REGION,
+  #    REPLAY_S3_BUCKET and REPLAY_BASE_URL. ──────────────────────────────
   deploy-replay:
     needs: build-replay-bundle
     if: always() && needs.build-replay-bundle.result != 'skipped'
     continue-on-error: true
     runs-on: ubuntu-22.04
     permissions:
-      contents: write
+      contents: read
+      id-token: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           pattern: replay-bundle-*
@@ -165,30 +168,34 @@ jobs:
             echo '</ul>'
           } > "${STAGE}/index.html"
 
-      - name: Deploy to gh-pages
+      - name: Configure AWS credentials (OIDC)
         if: steps.stage.outputs.count != '0'
-        uses: peaceiris/actions-gh-pages@v4
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: _pages_stage
-          # Per-run subdir so previous runs are preserved and findable.
-          destination_dir: runs/${{ github.run_id }}
-          # Don't blow away other runs' subdirs on this branch.
-          keep_files: true
-          commit_message: 'replay: run ${{ github.run_id }}'
+          role-to-assume: ${{ vars.REPLAY_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.REPLAY_AWS_REGION }}
+
+      - name: Upload to S3
+        if: steps.stage.outputs.count != '0'
+        env:
+          BUCKET: ${{ vars.REPLAY_S3_BUCKET }}
+        # Per-run prefix so previous runs stay reachable until they expire.
+        run: |
+          set -euo pipefail
+          aws s3 sync _pages_stage "s3://${BUCKET}/runs/${{ github.run_id }}/" --only-show-errors
 
       - name: Comment replay URLs on PR
         if: github.event_name == 'pull_request' && steps.stage.outputs.count != '0'
         uses: actions/github-script@v7
+        env:
+          REPLAY_BASE_URL: ${{ vars.REPLAY_BASE_URL }}
         with:
           script: |
             const fs = require('fs');
             const dirs = fs.readdirSync('_pages_stage', {withFileTypes: true})
               .filter(e => e.isDirectory())
               .map(e => e.name);
-            const owner = context.repo.owner;
-            const repo  = context.repo.repo;
-            const base  = `https://${owner}.github.io/${repo}/runs/${context.runId}`;
+            const base  = `${process.env.REPLAY_BASE_URL.replace(/\/+$/, '')}/runs/${context.runId}`;
             const lines = [
               '## Replay viewer (Hawkeye WASM, experimental)',
               '',
@@ -197,10 +204,12 @@ jobs:
               'Per-case:',
               ...dirs.map(d => `- [${d}](${base}/${d}/)`),
               '',
-              '_Replay built with Hawkeye WASM @ pinned commit. The viewer is single-threaded and requires WebGL2._',
+              '_Replay built with Hawkeye WASM @ pinned commit. The viewer is single-threaded and requires WebGL2. Links expire after 30 days._',
             ];
             await github.rest.issues.createComment({
-              issue_number: context.issue.number, owner, repo,
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
               body: lines.join('\n'),
             });
 
