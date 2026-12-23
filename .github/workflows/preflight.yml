@@ -113,6 +113,62 @@ jobs:
           path: _bundle/${{ matrix.name }}/
           retention-days: 14
 
+  # ── Per-sim-case: upload the ULog to Flight Review. No password: GitHub
+  #    signs an ID that says which repository this run belongs to. Pull
+  #    requests from forks can't get one, so they skip this. ─────────────
+  upload-flight-review:
+    needs: [run-case, discover-sim-cases]
+    if: >-
+      always() && needs.discover-sim-cases.outputs.has-sim == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover-sim-cases.outputs.matrix) }}
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+    steps:
+      - name: Download case artifact (contains the ULog)
+        uses: actions/download-artifact@v4
+        with:
+          name: preflight-${{ matrix.name }}-${{ github.run_id }}
+          path: _case
+
+      - name: Locate ULog
+        id: ulg
+        run: |
+          set -euo pipefail
+          ULG=$(find _case -maxdepth 2 -name '*.ulg' | head -1 || true)
+          echo "path=${ULG}" >> "${GITHUB_OUTPUT}"
+
+      - id: review
+        if: steps.ulg.outputs.path != ''
+        uses: harelab-ucsc/px4-preflight-runner/actions/upload-flight-review@main
+        with:
+          ulog-path: ${{ steps.ulg.outputs.path }}
+          case-name: ${{ matrix.name }}
+          server-url: https://flight-review.derick.mathews.one
+          github-id: 'true'
+
+      - name: Save link for the PR comment
+        if: steps.review.outputs.url != ''
+        env:
+          CASE: ${{ matrix.name }}
+          URL: ${{ steps.review.outputs.url }}
+        run: |
+          mkdir -p _link
+          printf -- '- [%s](%s)\n' "${CASE}" "${URL}" > "_link/${CASE}.md"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.review.outputs.url != ''
+        with:
+          name: flight-review-link-${{ matrix.name }}
+          path: _link/
+          retention-days: 14
+
   # ── Single deploy job: aggregates all per-case bundles, publishes to a
   #    per-run subdir under gh-pages, and links them in the PR comment. ──
   deploy-replay:
@@ -205,21 +261,36 @@ jobs:
             });
 
   post-comment:
-    needs: run-case
-    if: github.event_name == 'pull_request'
+    needs: [run-case, upload-flight-review]
+    # Still comment when the Flight Review upload was skipped or failed.
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      needs.run-case.result == 'success'
     runs-on: ubuntu-22.04
     permissions:
       pull-requests: write
     steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flight-review-link-*
+          path: _links
+          merge-multiple: true
+
       - uses: actions/github-script@v7
         with:
           script: |
+            const fs = require('fs');
+            const links = fs.existsSync('_links')
+              ? fs.readdirSync('_links').sort().map(f => fs.readFileSync(`_links/${f}`, 'utf8').trim())
+              : [];
             const runUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const body = [
               '## Preflight Results',
               '',
               `Simulation artifacts: [View run](${runUrl})`,
               '',
+              ...(links.length ? ['**Flight Review charts:**', ...links, ''] : []),
               '**Replay locally:**',
               '1. Download the `preflight-offboard-waypoint-mission-*` artifact.',
               '2. Extract the `.ulg` file.',
